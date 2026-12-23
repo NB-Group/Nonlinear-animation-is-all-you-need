@@ -303,6 +303,15 @@ export default class SpringEaseExtension extends Extension {
             // progress), so this is not an adjustment-only concern; stock
             // x/y/translation pspecs span G_MAXFLOAT and stay exempt.
             let boundedProp = null;
+            // GJS does not expose ParamSpec min/max (pspec.minimum and
+            // pspec.maximum are undefined even for a bounded
+            // GObject.ParamSpec.double), so the direct read is only a
+            // fast path. Fall back to asking GObject to validate probe
+            // values: g_param_value_validate() snaps an out-of-range
+            // double or float to the spec's bound, which gives us the
+            // real range. Issue #9: without this the guarded clamp was
+            // dead on every GJS version and overshoot still flooded the
+            // journal / aborted ClutterBoxLayout on negative scales.
             const pspecBounds = pspec => {
                 try {
                     const mn = pspec.minimum, mx = pspec.maximum;
@@ -313,8 +322,39 @@ export default class SpringEaseExtension extends Extension {
                 } catch {
                     // introspection of range fields is best-effort
                 }
+                try {
+                    const typeName = pspec?.value_type?.name;
+                    if (typeName === 'gdouble' || typeName === 'gfloat') {
+                        const isDouble = typeName === 'gdouble';
+                        const probe = x => {
+                            const v = new GObject.Value();
+                            v.init(pspec.value_type);
+                            if (isDouble)
+                                v.set_double(x);
+                            else
+                                v.set_float(x);
+                            GObject.param_value_validate(pspec, v);
+                            return isDouble ? v.get_double() : v.get_float();
+                        };
+                        const lo = probe(-1e8), hi = probe(1e8);
+                        if (lo > -1e8 && hi < 1e8 && hi > lo)
+                            return [lo, hi];
+                    }
+                } catch {
+                    // param_value_validate missing or probe rejected
+                }
                 return null;
             };
+            // A scale or size that overshoots below zero yields a
+            // negative layout width, and Clutter aborts the whole shell
+            // ("ClutterBoxLayout ... minimum width: -2.7 < 0", issue #9:
+            // a dash icon animating out under the Overshoot preset takes
+            // scale to -0.1). These properties have no bounded pspec, so
+            // mark them non-negative by name.
+            const NON_NEGATIVE = new Set(['scale-x', 'scale-y',
+                'width', 'height', 'natural-width', 'natural-height',
+                'min-width', 'min-height']);
+            let shrinksToZero = false;
             for (const [prop, newTarget] of animated) {
                 const pspec = target.find_property?.(prop);
                 const typeName = pspec?.value_type?.name;
@@ -323,9 +363,17 @@ export default class SpringEaseExtension extends Extension {
                 if (typeof newTarget !== 'number' || !Number.isFinite(newTarget))
                     continue;
                 const isInt = typeName === 'gint' || typeName === 'guint';
-                const bounds = pspecBounds(pspec);
+                let bounds = pspecBounds(pspec);
                 if (bounds && !boundedProp)
                     boundedProp = prop;
+                if (NON_NEGATIVE.has(prop) && newTarget >= 0) {
+                    const now = target[prop.replaceAll('-', '_')];
+                    // ease-out-back overshoots by about 10% of the travel
+                    if (typeof now !== 'number' ||
+                            newTarget - 0.15 * Math.abs(now - newTarget) < 0)
+                        shrinksToZero = true;
+                    bounds ??= [0, Number.MAX_VALUE];
+                }
 
                 let cand = null;
                 if (continuityOn && simpleCase) {
@@ -486,12 +534,13 @@ export default class SpringEaseExtension extends Extension {
                     // main loop. Adjustments are ALWAYS bounded semantics
                     // ([0,1] control surfaces); actors only when their
                     // pspec actually declares a finite range.
-                    if ((boundedProp || !isActor) &&
+                    if ((boundedProp || shrinksToZero || !isActor) &&
                             (mode === Clutter.AnimationMode.EASE_OUT_BACK ||
                              mode === Clutter.AnimationMode.EASE_OUT_ELASTIC)) {
                         mode = Clutter.AnimationMode.EASE_IN_OUT_CUBIC;
                         dbg(`clamp-mode ${c.mode} -> in-out-cubic ` +
-                            `prop=${boundedProp ?? '(adj)'} ` +
+                            `prop=${boundedProp ?? (shrinksToZero ?
+                                '(shrink)' : '(adj)')} ` +
                             `actor=${isActor}`);
                     }
                     props.mode = mode;
@@ -519,6 +568,19 @@ export default class SpringEaseExtension extends Extension {
             if (!plan || disposedTargets.has(target))
                 return;
             try {
+                // Opacity is an 8-bit value, so an Overshoot fade past 0
+                // or 255 wraps around and flashes (issue #9: 33, 20, 8,
+                // 0, 249, 243, ... during a 255 to 0 fade). Keep the
+                // bounce on movement, let the fade itself settle without
+                // it: swap ONLY the opacity transition's mode.
+                if (plan.animatedProps?.includes('opacity')) {
+                    const fade = target.get_transition?.('opacity');
+                    const fm = fade?.get_progress_mode?.();
+                    if (fm === Clutter.AnimationMode.EASE_OUT_BACK ||
+                            fm === Clutter.AnimationMode.EASE_OUT_ELASTIC)
+                        fade.set_progress_mode(
+                            Clutter.AnimationMode.EASE_OUT_CUBIC);
+                }
                 // Opacity is a function of POSITION, not time: the window
                 // fades in proportion to how far it has traveled along its
                 // minimize/restore path, so whatever the velocity profile

@@ -39,6 +39,24 @@ const state = {
     Clutter: {AnimationMode: {EASE_OUT_CUBIC: 6, EASE_IN_OUT_CUBIC: 3,
         EASE_OUT_BACK: 20}, Actor: function Actor() {}},
     dbg: () => {},
+    // GJS ParamSpecs do NOT expose minimum/maximum; the probe path in
+    // pspecBounds goes through GObject.param_value_validate, which clamps.
+    GObject: {
+        Value: class {
+            init() { this.v = 0; }
+            set_double(x) { this.v = x; }
+            get_double() { return this.v; }
+            set_float(x) { this.v = x; }
+            get_float() { return this.v; }
+        },
+        param_value_validate: (pspec, v) => {
+            const [lo, hi] = pspec._range;
+            if (v.v < lo)
+                v.v = lo;
+            else if (v.v > hi)
+                v.v = hi;
+        },
+    },
     // Stub for the accessibility gate: animations enabled, and the
     // reduced-motion enum absent exactly like GNOME 49/50.
     St: {
@@ -111,3 +129,47 @@ backFn(freeActor, fProps, null, null);
 if (fProps.mode !== 20)
     throw new Error(`unbounded actor must keep overshoot (mode=${fProps.mode})`);
 console.log('planEaseInner smoke: overshoot clamped on bounded, kept on free');
+
+// Regression (issue #9, 2026-12-23): on real GJS, pspec.minimum and
+// pspec.maximum are undefined, so the earlier bounded-pspec test was
+// passing against a stub shape the runtime never produces. Boundedness
+// must come from a param_value_validate probe; overshoot on a scale or
+// size shrinking to zero must also be clamped (it went negative and
+// aborted ClutterBoxLayout), and driver writes must stay >= 0.
+const probedActor = new actorCtor();
+probedActor.find_property = () => ({
+    value_type: {name: 'gdouble'}, _range: [0, 1]});
+const pProps = {slide_x: 1, duration: 400};
+backFn(probedActor, pProps, null, null);
+if (pProps.mode !== 3)
+    throw new Error(`probe-bounded overshoot not clamped (mode=${pProps.mode})`);
+const unboundDouble = new actorCtor();
+unboundDouble.find_property = () => ({
+    value_type: {name: 'gdouble'}, _range: [-1e30, 1e30]});
+const uProps = {x: 100, duration: 400};
+backFn(unboundDouble, uProps, null, null);
+if (uProps.mode !== 20)
+    throw new Error(`unbounded gdouble must keep overshoot (mode=${uProps.mode})`);
+const dashActor = new actorCtor();
+dashActor.scale_x = 1;
+dashActor.find_property = () => ({value_type: {name: 'gfloat'}});
+const dProps = {scale_x: 0, duration: 400};
+backFn(dashActor, dProps, null, null);
+if (dProps.mode !== 3)
+    throw new Error(`shrink-to-zero overshoot not clamped (mode=${dProps.mode})`);
+const growActor = new actorCtor();
+growActor.scale_x = 1;
+growActor.find_property = () => ({value_type: {name: 'gfloat'}});
+const gProps = {scale_x: 2, duration: 400};
+backFn(growActor, gProps, null, null);
+if (gProps.mode !== 20)
+    throw new Error(`growing scale must keep overshoot (mode=${gProps.mode})`);
+const sdash = new actorCtor();
+sdash.scale_x = 1;
+sdash.find_property = () => ({value_type: {name: 'gfloat'}});
+const sdProps = {scale_x: 0, duration: 400};
+const sdPlan = splineFn(sdash, sdProps, null, null);
+if (sdPlan.drivers.length !== 1 || !sdPlan.drivers[0].bounds ||
+        sdPlan.drivers[0].bounds[0] !== 0)
+    throw new Error('shrink-to-zero spline driver not clamped to >= 0');
+console.log('planEaseInner smoke: issue #9 clamp (probe/shrink/driver)');
